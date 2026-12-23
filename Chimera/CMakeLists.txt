@@ -9,7 +9,7 @@ option(CHIMERA_ENABLE_GPU
     ON)
 
 option(ENABLE_TEST
-    "Build test_gather and test_dist_decomp targets"
+    "Build CPU and enabled GPU tests"
     OFF)
 
 option(CHIMERA_ENABLE_LEGACY_TARGETS
@@ -198,6 +198,10 @@ if(CHIMERA_ENABLE_LEGACY_TARGETS)
 endif()
 
 if(ENABLE_TEST)
+    if(CHIMERA_ENABLE_GPU)
+        add_executable(test_tensor_assignment cpp/test/test_tensor_assignment.cu)
+        target_include_directories(test_tensor_assignment PRIVATE cpp/cuda/include)
+    endif()
     add_executable(test_gather cpp/test/test_gather.cpp)
     target_include_directories(test_gather PRIVATE cpp/app)
     target_link_libraries(test_gather PRIVATE chimera_core chimera_app_utils)

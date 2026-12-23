@@ -1,4 +1,5 @@
 #include "build_index.hpp"
+#include "tensor_assignment.cuh"
 
 #define EIGEN_NO_CUDA
 
@@ -754,7 +755,7 @@ class ClusteredStage1Buffer
 void write_index_metadata_json(
     const std::string& index_dir,
     const doc_format::Header& header,
-    int max_cluster_size_tokens)
+    int max_cluster_size_tokens, bool tensor)
 {
     clustered_format::Header cluster_header;
     cluster_header.version = 2;
@@ -800,6 +801,7 @@ void write_index_metadata_json(
         << "  \"build_status\": \"complete\",\n"
         << "  \"builder\": \"gpu_build\",\n"
         << "  \"built_at_utc\": \"" << current_utc_timestamp() << "\",\n"
+        << "  \"assignment\": \"" << (tensor ? "fp16-tensor" : "cagra") << "\",\n"
         << "  \"centroid_sample_seed\": " << kDefaultCentroidSampleSeed << ",\n"
         << "  \"rotator_seed\": " << kDefaultRotatorSeed << ",\n"
         << "  \"n\": " << header.n << ",\n"
@@ -1180,7 +1182,8 @@ std::vector<uint32_t> assign_embeddings_multi_gpu(
     const MmapedEmbeddings& data,
     const std::vector<float>& centroids,
     size_t n_clusters,
-    size_t assign_batch)
+    size_t assign_batch,
+    const std::vector<uint16_t>& half_centroids)
 {
     auto device_ids = visible_gpu_ids();
     const size_t total_batches = (data.num_embeddings + assign_batch - 1) / assign_batch;
@@ -1214,6 +1217,20 @@ std::vector<uint32_t> assign_embeddings_multi_gpu(
         {
             try
             {
+                if (data.fp16)
+                {
+                    BUILD_CUDA_CHECK(cudaSetDevice(device_id));
+                    tensor_assignment::Workspace workspace(half_centroids);
+                    while (!should_stop.load(std::memory_order_relaxed))
+                    {
+                        const size_t start = next_batch_start.fetch_add(assign_batch);
+                        if (start >= data.num_embeddings) break;
+                        const size_t count = std::min(assign_batch, data.num_embeddings - start);
+                        workspace.run(data.fp16 + start * data.d, count, list_nos.data() + start);
+                        report_progress(progress, count);
+                    }
+                    return;
+                }
                 assign_shard_batches_on_device(
                     data,
                     centroids,
@@ -1264,6 +1281,8 @@ void build_index(
 
     const size_t n = data.num_embeddings;
     const size_t d = data.d;
+    if (data.fp16 && (d != tensor_assignment::D || n_clusters > 65535ULL * tensor_assignment::W))
+        throw std::invalid_argument("FP16 tensor assignment requires 128 dimensions and <= 33553920 centroids");
     const auto build_start = Clock::now();
 
     std::filesystem::create_directories(index_dir);
@@ -1313,28 +1332,52 @@ void build_index(
     std::shuffle(indices.begin(), indices.end(), rng);
     indices.resize(n_clusters);
 
-    centroids.resize(n_clusters * d);
-    for (size_t i = 0; i < n_clusters; ++i)
+    std::vector<uint16_t> half_centroids;
+    if (data.fp16)
     {
-        std::memcpy(&centroids[i * d], data.embedding_ptr(indices[i]), d * sizeof(float));
+        half_centroids.resize(n_clusters * d);
+        #pragma omp parallel for
+        for (size_t i = 0; i < n_clusters; ++i)
+            std::memcpy(&half_centroids[i * d], data.fp16 + indices[i] * d, d * sizeof(uint16_t));
     }
+    else
+    {
+        centroids.resize(n_clusters * d);
+        for (size_t i = 0; i < n_clusters; ++i)
+            std::memcpy(&centroids[i * d], data.embedding_ptr(indices[i]), d * sizeof(float));
+    }
+    std::vector<size_t>().swap(indices);
+    data.advise_sequential();
 
     const auto step1_end = Clock::now();
     std::cout << "[build_index] Step 1 done in "
               << format_elapsed(elapsed_ms(step1_start, step1_end))
               << ". Sampled centroids." << std::endl;
 
-    constexpr size_t assign_batch = 65536;
+    constexpr size_t assign_batch = tensor_assignment::B;
     const auto step2_start = Clock::now();
-    auto list_nos = assign_embeddings_multi_gpu(data, centroids, n_clusters, assign_batch);
+    auto list_nos = assign_embeddings_multi_gpu(data, centroids, n_clusters, assign_batch, half_centroids);
     const auto step2_end = Clock::now();
     std::cout << "[build_index] Step 2 done in "
               << format_elapsed(elapsed_ms(step2_start, step2_end))
-              << ". Embeddings assigned with non-rotated CAGRA." << std::endl;
+              << (data.fp16 ? ". Exhaustive FP16 tensor assignment." :
+                              ". Embeddings assigned with non-rotated CAGRA.") << std::endl;
+
+    // The persisted graph and the original rotator use float inputs.
+    if (data.fp16)
+    {
+        centroids.resize(n_clusters * d);
+        #pragma omp parallel for
+        for (size_t i = 0; i < half_centroids.size(); ++i)
+            centroids[i] = __half2float(__ushort_as_half(half_centroids[i]));
+        std::vector<uint16_t>().swap(half_centroids);
+    }
 
     constexpr RotatorType kRotatorType = RotatorType::FhtKacRotator;
     BUILD_CUDA_CHECK(cudaSetDevice(0));
-    Rotator<float> *rotator = choose_rotator<float>(d, kRotatorType, PADDED_DIM);
+    // Use the same rotation seed advertised in index_metadata.json.
+    Rotator<float> *rotator = choose_rotator_with_seed<float>(
+        d, kRotatorType, PADDED_DIM, kDefaultRotatorSeed);
 
     std::cout << "[build_index] Step 3: Rotating centroids and building persisted CAGRA graph on "
               << n_clusters << " centroids ..." << std::endl;
@@ -1456,11 +1499,20 @@ void build_index(
             data.prefetch_embeddings(end, std::min(batch_size, n - end));
         }
 
-        const float* raw_batch = data.embedding_ptr(start);
+
 #pragma omp parallel for
         for (size_t i = 0; i < cur_batch; ++i)
         {
-            const float* raw_vec = raw_batch + i * d;
+            float row[tensor_assignment::D];
+            const float* raw_vec;
+            if (data.fp16)
+            {
+                const uint16_t* src = data.fp16 + (start + i) * d;
+                for (size_t k = 0; k < d; ++k)
+                    row[k] = __half2float(__ushort_as_half(src[k]));
+                raw_vec = row;
+            }
+            else raw_vec = data.embedding_ptr(start + i);
             rotator->rotate(raw_vec, &rotated[i * PADDED_DIM]);
 
             encode_one_bit(
@@ -1513,7 +1565,7 @@ void build_index(
         header,
         *rotator);
     clustered_stage1_buffer.write_to_file(clustered_stage1_path);
-    write_index_metadata_json(index_dir, header, max_cluster_size_tokens);
+    write_index_metadata_json(index_dir, header, max_cluster_size_tokens, data.fp16 != nullptr);
     const auto flush_end = Clock::now();
 
     std::cout << "[build_index] Step 5 done in "

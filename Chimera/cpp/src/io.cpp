@@ -22,6 +22,7 @@ void reset_mmaped_embeddings(MmapedEmbeddings& embeddings) {
     embeddings.mapping_ = nullptr;
     embeddings.mapping_size_ = 0;
     embeddings.data_ = nullptr;
+    embeddings.fp16 = nullptr;
     embeddings.num_embeddings = 0;
     embeddings.d = 0;
 }
@@ -48,6 +49,7 @@ MmapedEmbeddings& MmapedEmbeddings::operator=(MmapedEmbeddings&& other) noexcept
     mapping_ = other.mapping_;
     mapping_size_ = other.mapping_size_;
     data_ = other.data_;
+    fp16 = other.fp16;
     num_embeddings = other.num_embeddings;
     d = other.d;
 
@@ -68,6 +70,7 @@ const float* MmapedEmbeddings::embedding_ptr(size_t index) const {
     if (index >= num_embeddings) {
         throw std::out_of_range("Embedding index out of range in MmapedEmbeddings::embedding_ptr");
     }
+    if (fp16) throw std::logic_error("FP16 input has no float view");
     return data_ + index * d;
 }
 
@@ -75,7 +78,7 @@ void MmapedEmbeddings::copy_embeddings(size_t start, size_t count, float* dst) c
     if (start + count > num_embeddings) {
         throw std::out_of_range("Embedding range out of range in MmapedEmbeddings::copy_embeddings");
     }
-    std::memcpy(dst, data_ + start * d, count * d * sizeof(float));
+    if (count) std::memcpy(dst, embedding_ptr(start), count * d * sizeof(float));
 }
 
 void MmapedEmbeddings::advise_sequential() const {
@@ -101,8 +104,9 @@ void MmapedEmbeddings::prefetch_embeddings(size_t start, size_t count) const {
 
 #ifdef POSIX_FADV_WILLNEED
     if (fd_ != -1) {
-        const size_t byte_offset = kEmbeddingHeaderBytes + start * d * sizeof(float);
-        const size_t byte_count = count * d * sizeof(float);
+        const size_t stride = d * (fp16 ? sizeof(uint16_t) : sizeof(float));
+        const size_t byte_offset = (fp16 ? 0 : kEmbeddingHeaderBytes) + start * stride;
+        const size_t byte_count = count * stride;
         (void)posix_fadvise(
             fd_,
             static_cast<off_t>(byte_offset),
@@ -129,7 +133,7 @@ std::vector<float> load_data(size_t& num_embeddings, size_t& d, std::string file
     return embeddings;
 }
 
-MmapedEmbeddings load_data_mmap(std::string filename) {
+MmapedEmbeddings load_data_mmap(std::string filename, size_t raw_fp16_dim) {
     MmapedEmbeddings embeddings;
 
     embeddings.fd_ = open(filename.c_str(), O_RDONLY);
@@ -154,6 +158,17 @@ MmapedEmbeddings load_data_mmap(std::string filename) {
     if (embeddings.mapping_ == MAP_FAILED) {
         close(embeddings.fd_);
         throw std::runtime_error("Failed to mmap embedding file: " + filename);
+    }
+
+    if (raw_fp16_dim) {
+        const size_t stride = raw_fp16_dim * sizeof(uint16_t);
+        if (!stride || embeddings.mapping_size_ % stride) {
+            throw std::runtime_error("Incomplete FP16 embedding row");
+        }
+        embeddings.fp16 = static_cast<const uint16_t*>(embeddings.mapping_);
+        embeddings.num_embeddings = embeddings.mapping_size_ / stride;
+        embeddings.d = raw_fp16_dim;
+        return embeddings;
     }
 
     int n_ = 0;

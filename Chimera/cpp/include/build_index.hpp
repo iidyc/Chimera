@@ -10,7 +10,7 @@
 // GPU-accelerated index build pipeline
 // ---------------------------------------------------------------------------
 // 1. Randomly sample centroids
-// 2. Build a temporary non-rotated CAGRA graph for fast centroid assignment
+// 2. Assign original rows with CAGRA (FP32) or exhaustive Tensor Core L2 (FP16)
 // 3. Build the persisted CAGRA graph on rotated centroids
 // 4. Assemble IVF_PG, quantize data, and serialize everything into `index_dir`
 //    as `ivf.bin`, `doc_1bit.bin`, `doc_4bit.bin`, `doc_4bit_ex.bin`,

@@ -113,6 +113,45 @@ Chimera/build/gpu_build \
 
 `gpu_build` samples centroids, assigns token embeddings, builds IVF/CAGRA metadata, rotates and quantizes token embeddings, and writes the split index directory.
 
+### FP16 Tensor Core assignment
+
+For 128-dimensional embeddings on SM80 or newer, use the optional
+`--assignment fp16-tensor` path. Build for the target GPU architecture.
+The input is a **headerless**, row-major array of little-endian binary16
+values in document order, with exactly 256 bytes per token. A file that
+includes a shape header needs that header removed before use. The document
+lengths file still begins with an int32 document count followed by one int32
+length per document. Choose a fresh output directory for each build.
+
+```bash
+Chimera/build/gpu_build --assignment fp16-tensor \
+  --index_dir dataset/msmarco/tensor_2m \
+  --doclens dataset/msmarco/raw/doclens.bin \
+  --data dataset/msmarco/raw/msmarco.doc.embeddings.fp16.fbin \
+  --n_clusters 2000000
+```
+
+The builder uses seed 42 for both centroid sampling and the rotation.
+Previously the builder recorded 42 for the rotation even though the flip
+mask was random. For those indexes use the embedded mask for search.
+Each visible GPU keeps a packed
+copy of the sampled centroids and claims batches of up to 65,536 tokens.
+The kernel uses FP16 inputs with FP32 accumulators and maximizes
+`dot(x, c) - squared_norm(c) / 2` over all centroids. Equal computed scores
+select the lowest centroid ID. At two million centroids the temporary
+reduction buffer uses about 1.91 GiB per GPU.
+
+Only assignment changes. The persisted routing graph still uses CAGRA,
+and the existing rotator and code encoder consume floating-point rows.
+Only the centroid table and individual rows are widened for those stages.
+The same search executable reads both index variants. Assignment can differ
+from approximate graph search, so evaluate recall separately. The metadata
+records the assignment method. The default `--assignment cagra` retains the
+original headered FP32 input and graph-based assignment.
+
+To run the CUDA regression test, configure with `-DENABLE_TEST=ON`, build
+the `test_tensor_assignment` target and run it on a compatible device.
+
 ## Run Search
 
 Direct canonical GPU search:
